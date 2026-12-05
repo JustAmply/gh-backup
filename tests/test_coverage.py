@@ -1,11 +1,14 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from gh_backup.coverage import (
     CoveragePolicy,
     load_pinned_version,
     missing_required_options,
+    verify_installed_tool,
 )
 
 
@@ -42,11 +45,32 @@ class CoveragePolicyTests(unittest.TestCase):
 
     def test_capability_check_reports_options_missing_from_pinned_tool(self) -> None:
         policy = CoveragePolicy.load_default()
-        help_text = " ".join(policy.required_tool_options - {"--security-advisories"})
+        help_text = " ".join(
+            (policy.required_tool_options - {"--security-advisories"})
+            | {"--security-advisories-preview"}
+        )
 
         self.assertEqual(
             missing_required_options(policy, help_text), ["--security-advisories"]
         )
+
+    def test_capability_check_rejects_a_version_with_the_same_prefix(self) -> None:
+        policy = CoveragePolicy.load_default()
+        command = Mock(
+            side_effect=[
+                subprocess.CompletedProcess(
+                    [], 0, stdout=f"{policy.tool_name} {policy.pinned_version}0"
+                ),
+                subprocess.CompletedProcess(
+                    [], 0, stdout=" ".join(policy.required_tool_options)
+                ),
+            ]
+        )
+
+        errors = verify_installed_tool(policy, run_command=command)
+
+        self.assertEqual(len(errors), 1)
+        self.assertIn(f"expected {policy.pinned_version}", errors[0])
 
 
 if __name__ == "__main__":

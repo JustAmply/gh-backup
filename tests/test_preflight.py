@@ -6,6 +6,25 @@ from gh_backup.preflight import validate_environment
 
 
 class PreflightTests(unittest.TestCase):
+    def test_numeric_thresholds_require_finite_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            errors = validate_environment(
+                {
+                    "GITHUB_TOKEN": "secret-token",
+                    "BACKUP_DATA_DIR": temp_dir,
+                    "BACKUP_MAX_AGE_HOURS": "inf",
+                    "BACKUP_MIN_FREE_GB": "NaN",
+                }
+            )
+
+        self.assertEqual(
+            errors,
+            [
+                "BACKUP_MAX_AGE_HOURS must be finite",
+                "BACKUP_MIN_FREE_GB must be finite",
+            ],
+        )
+
     def test_invalid_operational_values_are_reported_together(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             errors = validate_environment(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,9 +72,8 @@ class CoveragePolicy:
 def missing_required_options(
     policy: CoveragePolicy, tool_help: str
 ) -> list[str]:
-    return sorted(
-        option for option in policy.required_tool_options if option not in tool_help
-    )
+    long_options = set(re.findall(r"(?<![\w-])--[\w-]+", tool_help))
+    return sorted(policy.required_tool_options - long_options)
 
 
 def verify_installed_tool(
@@ -83,7 +83,7 @@ def verify_installed_tool(
     version = run_command(
         [policy.tool_name, "--version"], check=True, capture_output=True, text=True
     ).stdout.strip()
-    if policy.pinned_version not in version:
+    if policy.pinned_version not in version.split():
         errors.append(
             f"{policy.tool_name} version is {version!r}; "
             f"expected {policy.pinned_version}"

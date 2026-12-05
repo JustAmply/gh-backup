@@ -8,7 +8,7 @@ import secrets
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import MutableMapping, Protocol
 
@@ -234,6 +234,7 @@ class BackupRunner:
             finished_at=self._clock(),
             detail=detail,
         )
+        LOGGER.info("%s succeeded for %s", stage, target)
         return True
 
 
@@ -255,11 +256,12 @@ class BackupApplication:
 
     def run(self) -> int:
         started_at = self._clock()
-        run_id = self._environment.get(
-            "GH_BACKUP_RUN_ID",
-            f"{started_at.astimezone().strftime('%Y%m%dT%H%M%SZ')}-"
-            f"{secrets.token_hex(4)}",
-        )
+        run_id = self._environment.get("GH_BACKUP_RUN_ID")
+        if run_id is None:
+            run_id = (
+                f"{started_at.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
+                f"{secrets.token_hex(4)}"
+            )
         data_dir = Path(self._environment.get("BACKUP_DATA_DIR", "/data"))
         log_file = self._environment.get(
             "GH_BACKUP_LOG_FILE", str(data_dir / "logs" / f"{run_id}.log")
@@ -274,13 +276,24 @@ class BackupApplication:
         try:
             log_path = Path(log_file)
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_path.touch(exist_ok=True)
-        except OSError as exc:
-            detail = f"Backup log cannot be created: {exc}"
+            handler = logging.FileHandler(log_path, encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            reason = exc.strerror if isinstance(exc, OSError) else None
+            detail = f"Backup log cannot be created: {reason or type(exc).__name__}"
             LOGGER.error("%s", detail)
             manifest.fail(errors=detail, finished_at=self._clock())
             return 1
 
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s: %(message)s"))
+        LOGGER.addHandler(handler)
+        try:
+            return self._execute(manifest)
+        finally:
+            LOGGER.removeHandler(handler)
+            handler.close()
+
+    def _execute(self, manifest: RunManifest) -> int:
+        LOGGER.info("Backup run %s started", manifest.run_id)
         try:
             operational_config = OperationalConfig.from_environment(
                 self._environment
@@ -325,6 +338,7 @@ class BackupApplication:
             manifest.fail(errors=errors, finished_at=self._clock())
             return 1
         terminal_status = manifest.finish(finished_at=self._clock())
+        LOGGER.info("Backup run %s ended as %s", manifest.run_id, terminal_status)
         return 0 if terminal_status == "verified" else 1
 
 
@@ -332,7 +346,9 @@ def main() -> int:
     from gh_backup.command_adapter import CommandBackupAdapter
     from gh_backup.offsite import offsite_adapter_from_config
 
-    logging.basicConfig(format="%(asctime)s %(levelname)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s"
+    )
     return BackupApplication(
         environment=os.environ,
         adapter_factory=CommandBackupAdapter,

@@ -2,6 +2,7 @@
 .github
 .env
 .env.example
+secrets/
 docker-compose.yml
 README.md
 README.local.md

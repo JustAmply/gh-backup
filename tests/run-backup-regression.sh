@@ -243,17 +243,6 @@ printf 'unexpected supercronic args: %s\n' "$*" >&2
 exit 1
 EOF
 
-  cat > "${TEST_BIN_DIR}/python3" <<'EOF'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-if [[ "${1:-}" == "-c" && "${2:-}" == *"secrets.token_hex"* ]]; then
-  printf '%s' "${TEST_RUN_ID_SUFFIX:-a1b2c3d4}"
-  exit 0
-fi
-printf 'unexpected python3 args: %s\n' "$*" >&2
-exit 1
-EOF
-
   cat > "${TEST_BIN_DIR}/sitecustomize.py" <<'EOF'
 import io
 import json
@@ -284,8 +273,7 @@ EOF
     "${TEST_BIN_DIR}/git-lfs" \
     "${TEST_BIN_DIR}/restic" \
     "${TEST_BIN_DIR}/flock" \
-    "${TEST_BIN_DIR}/supercronic" \
-    "${TEST_BIN_DIR}/python3"
+    "${TEST_BIN_DIR}/supercronic"
 }
 
 run_backup() {
@@ -302,14 +290,16 @@ run_backup() {
     TEST_GHORG_SCENARIO="${ghorg_scenario}" \
     TEST_GITHUB_AUTH_LOGIN="${auth_login}" \
     TEST_GITHUB_AUTH_FAILURE="${TEST_GITHUB_AUTH_FAILURE:-}" \
-    TEST_RUN_ID_SUFFIX="${TEST_RUN_ID_SUFFIX:-a1b2c3d4}" \
+    GH_BACKUP_RUN_ID="regression-${TEST_RUN_ID_SUFFIX:-a1b2c3d4}" \
     GH_BACKUP_RUNNER_PYTHON="python" \
     GH_BACKUP_COMMAND_SHELL="$(cygpath -w /usr/bin/bash 2>/dev/null || true)" \
     PYTHONPATH="${TEST_BIN_DIR}:${ROOT_DIR}" \
     GITHUB_OWNER="${owner}" \
     GITHUB_ORGS="${orgs}" \
     GITHUB_TOKEN="${TEST_GITHUB_TOKEN-ghp_testtoken}" \
+    GITHUB_TOKEN_FILE="${TEST_GITHUB_TOKEN_FILE:-}" \
     BACKUP_DATA_DIR="${TEST_DATA_DIR}" \
+    BACKUP_MAX_AGE_HOURS="${TEST_BACKUP_MAX_AGE_HOURS:-26}" \
     BACKUP_MIN_FREE_GB="${TEST_BACKUP_MIN_FREE_GB:-0}" \
     GHORG_INCLUDE_SUBMODULES="${TEST_INCLUDE_SUBMODULES:-true}" \
     RESTIC_REPOSITORY="${TEST_RESTIC_REPOSITORY:-}" \
@@ -450,6 +440,7 @@ main() {
 
   TEST_GITHUB_TOKEN="" \
     TEST_INCLUDE_SUBMODULES="perhaps" \
+    TEST_BACKUP_MAX_AGE_HOURS="1e100" \
     TEST_BACKUP_MIN_FREE_GB="-1" \
     TEST_RUN_ID_SUFFIX="invalidconfig" \
     run_backup_expect_failure "${TMP_DIR}/invalid-configuration.log"
@@ -457,9 +448,30 @@ main() {
   assert_contains "${TEST_DATA_DIR}/state/last-run.json" '"status": "failed"'
   assert_contains "${TEST_DATA_DIR}/state/last-run.json" "GitHub token value is empty"
   assert_contains "${TEST_DATA_DIR}/state/last-run.json" "GHORG_INCLUDE_SUBMODULES must be a boolean value"
+  assert_contains "${TEST_DATA_DIR}/state/last-run.json" "BACKUP_MAX_AGE_HOURS exceeds the supported duration"
   assert_contains "${TEST_DATA_DIR}/state/last-run.json" "BACKUP_MIN_FREE_GB must not be negative"
   assert_contains "${TEST_DATA_DIR}/state/last-success.json" "-a1b2c3d4"
   assert_not_contains "${TEST_DATA_DIR}/state/last-success.json" "-invalidconfig"
+
+  cp "${TEST_DATA_DIR}/state/last-success.json" "${TMP_DIR}/previous-success.json"
+  mv "${TEST_DATA_DIR}/logs" "${TMP_DIR}/previous-logs"
+  : > "${TEST_DATA_DIR}/logs"
+  TEST_RUN_ID_SUFFIX="blocked-log" \
+    run_backup_expect_failure "${TMP_DIR}/blocked-log.log"
+  assert_contains "${TEST_DATA_DIR}/state/last-run.json" '"run_id": "regression-blocked-log"'
+  assert_contains "${TEST_DATA_DIR}/state/last-run.json" '"status": "failed"'
+  assert_contains "${TEST_DATA_DIR}/state/last-run.json" "Backup log cannot be created"
+  cmp "${TEST_DATA_DIR}/state/runs/regression-blocked-log.json" "${TEST_DATA_DIR}/state/last-run.json"
+  cmp "${TMP_DIR}/previous-success.json" "${TEST_DATA_DIR}/state/last-success.json"
+
+  reset_logs
+  write_stubs
+  printf '\xff' > "${TMP_DIR}/invalid-token"
+  TEST_GITHUB_TOKEN_FILE="${TMP_DIR}/invalid-token" \
+    run_backup_expect_failure "${TMP_DIR}/invalid-token.log"
+  assert_contains "${TEST_DATA_DIR}/state/last-run.json" '"status": "failed"'
+  assert_contains "${TEST_DATA_DIR}/state/last-run.json" "GitHub token file is not readable as UTF-8"
+  [[ ! -e "${TEST_DATA_DIR}/state/last-success.json" ]] || fail "An unreadable token published a recovery point"
 
   reset_logs
   write_stubs
@@ -497,6 +509,8 @@ main() {
   assert_contains "${TEST_DATA_DIR}/state/last-run.json" "-failed456"
   assert_contains "${TEST_DATA_DIR}/state/last-run.json" '"status": "failed"'
   assert_not_contains "${TEST_DATA_DIR}/state/last-run.json" "ghp_testtoken"
+  assert_contains "${TEST_DATA_DIR}/logs/regression-failed456.log" "simulated GitHub authentication failure: ***"
+  assert_not_contains "${TEST_DATA_DIR}/logs/regression-failed456.log" "ghp_testtoken"
   assert_contains "${TEST_DATA_DIR}/state/last-success.json" "-verified123"
   assert_not_contains "${TEST_DATA_DIR}/state/last-success.json" "-failed456"
 

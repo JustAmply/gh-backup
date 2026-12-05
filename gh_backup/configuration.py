@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -59,17 +60,13 @@ class HealthConfig:
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> HealthConfig:
         errors: list[str] = []
-        maximum_age_hours = _number(
-            environment, "BACKUP_MAX_AGE_HOURS", "26", errors
-        )
-        if maximum_age_hours is not None and maximum_age_hours <= 0:
-            errors.append("BACKUP_MAX_AGE_HOURS must be greater than zero")
+        maximum_age = _maximum_age(environment, errors)
         if errors:
             raise ConfigurationError(errors)
-        assert maximum_age_hours is not None
+        assert maximum_age is not None
         return cls(
             data_dir=Path(environment.get("BACKUP_DATA_DIR", "/data")),
-            maximum_age=timedelta(hours=maximum_age_hours),
+            maximum_age=maximum_age,
         )
 
 
@@ -98,10 +95,12 @@ class OperationalConfig:
                 errors.append(
                     f"GitHub token file is not readable: {token_file} ({exc})"
                 )
+            except UnicodeError:
+                errors.append("GitHub token file is not readable as UTF-8")
         else:
             token = environment.get("GITHUB_TOKEN", "").strip("\r\n")
         if not token and not any(
-            error.startswith("GitHub token file is not readable:") for error in errors
+            error.startswith("GitHub token file is not readable") for error in errors
         ):
             errors.append("GitHub token value is empty")
 
@@ -120,11 +119,7 @@ class OperationalConfig:
             environment, "GHORG_INCLUDE_SUBMODULES", "true", errors
         )
 
-        maximum_age_hours = _number(
-            environment, "BACKUP_MAX_AGE_HOURS", "26", errors
-        )
-        if maximum_age_hours is not None and maximum_age_hours <= 0:
-            errors.append("BACKUP_MAX_AGE_HOURS must be greater than zero")
+        maximum_age = _maximum_age(environment, errors)
 
         minimum_free_gb = _number(
             environment, "BACKUP_MIN_FREE_GB", "1", errors
@@ -139,7 +134,7 @@ class OperationalConfig:
             raise ConfigurationError(errors)
         assert include_submodules is not None
         assert run_on_startup is not None
-        assert maximum_age_hours is not None
+        assert maximum_age is not None
         assert minimum_free_gb is not None
         return cls(
             backup=BackupConfig(
@@ -153,7 +148,7 @@ class OperationalConfig:
             offsite=offsite,
             health=HealthConfig(
                 data_dir=data_dir,
-                maximum_age=timedelta(hours=maximum_age_hours),
+                maximum_age=maximum_age,
             ),
             minimum_free_gb=minimum_free_gb,
             run_on_startup=run_on_startup,
@@ -179,9 +174,29 @@ def _number(
     errors: list[str],
 ) -> float | None:
     try:
-        return float(environment.get(name, default))
+        value = float(environment.get(name, default))
     except ValueError:
         errors.append(f"{name} must be a number")
+        return None
+    if not math.isfinite(value):
+        errors.append(f"{name} must be finite")
+        return None
+    return value
+
+
+def _maximum_age(
+    environment: Mapping[str, str], errors: list[str]
+) -> timedelta | None:
+    hours = _number(environment, "BACKUP_MAX_AGE_HOURS", "26", errors)
+    if hours is None:
+        return None
+    if hours <= 0:
+        errors.append("BACKUP_MAX_AGE_HOURS must be greater than zero")
+        return None
+    try:
+        return timedelta(hours=hours)
+    except OverflowError:
+        errors.append("BACKUP_MAX_AGE_HOURS exceeds the supported duration")
         return None
 
 
@@ -211,14 +226,14 @@ def _offsite_config(
 
     password_file = Path(environment.get("RESTIC_PASSWORD_FILE", ""))
     try:
-        password_present = bool(
-            password_file.read_text(encoding="utf-8").strip("\r\n")
-        )
+        password = password_file.read_text(encoding="utf-8").strip("\r\n")
     except OSError as exc:
-        password_present = False
         errors.append(f"RESTIC_PASSWORD_FILE is not readable: {exc}")
-    if not password_present and password_file.is_file():
-        errors.append("RESTIC_PASSWORD_FILE is empty")
+    except UnicodeError:
+        errors.append("RESTIC_PASSWORD_FILE is not readable as UTF-8")
+    else:
+        if not password:
+            errors.append("RESTIC_PASSWORD_FILE is empty")
 
     daily = _positive_integer(
         environment, "BACKUP_RETENTION_DAILY", "7", errors
@@ -251,9 +266,13 @@ def _validate_storage(
     except OSError as exc:
         errors.append(f"Backup data directory is not writable: {data_dir} ({exc})")
     if minimum_free_gb is not None and minimum_free_gb >= 0:
-        free_gb = shutil.disk_usage(data_dir).free / (1024**3)
-        if free_gb < minimum_free_gb:
-            errors.append(
-                f"Backup data directory has {free_gb:.2f} GiB free; "
-                f"{minimum_free_gb:.2f} GiB required"
-            )
+        try:
+            free_gb = shutil.disk_usage(data_dir).free / (1024**3)
+        except OSError as exc:
+            errors.append(f"Backup data directory capacity is unreadable: {exc}")
+        else:
+            if free_gb < minimum_free_gb:
+                errors.append(
+                    f"Backup data directory has {free_gb:.2f} GiB free; "
+                    f"{minimum_free_gb:.2f} GiB required"
+                )

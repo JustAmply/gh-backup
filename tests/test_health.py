@@ -111,6 +111,63 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(report.last_run_id, "failed-run")
             self.assertEqual(report.recovery_point_run_id, "verified-run")
 
+    def test_cli_reports_a_verified_run_with_an_unpublished_recovery_point(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            state_dir = data_dir / "state"
+            now = datetime(2026, 7, 16, 12, 0, tzinfo=UTC)
+            published = RunManifest.start(
+                state_dir=state_dir,
+                run_id="published",
+                started_at=now - timedelta(hours=2),
+                log_file="/data/logs/published.log",
+            )
+            finish_verified(published, now - timedelta(hours=1))
+            last_success_path = state_dir / "last-success.json"
+            last_run_path = state_dir / "last-run.json"
+            last_success = last_success_path.read_bytes()
+            attempt = json.loads(last_success)
+            attempt["run_id"] = "verified-but-unpublished"
+            attempt["finished_at"] = now.isoformat()
+            last_run_path.write_text(json.dumps(attempt), encoding="utf-8")
+            last_run = last_run_path.read_bytes()
+
+            for command, expected_exit in (("status", 0), ("health", 1)):
+                with self.subTest(command=command):
+                    output = io.StringIO()
+                    result = main(
+                        [command, "--json"],
+                        environment={"BACKUP_DATA_DIR": str(data_dir)},
+                        now=lambda: now,
+                        output=output,
+                    )
+
+                    self.assertEqual(result, expected_exit)
+                    self.assertEqual(
+                        json.loads(output.getvalue()),
+                        {
+                            "status": "unhealthy",
+                            "reason": "latest verified run does not match the published recovery point",
+                            "last_run_id": "verified-but-unpublished",
+                            "recovery_point_run_id": "published",
+                            "recovery_age_seconds": 3600,
+                        },
+                    )
+            self.assertEqual(last_success_path.read_bytes(), last_success)
+            self.assertEqual(last_run_path.read_bytes(), last_run)
+
+            last_run_path.unlink()
+            output = io.StringIO()
+            result = main(
+                ["health", "--json"],
+                environment={"BACKUP_DATA_DIR": str(data_dir)},
+                now=lambda: now,
+                output=output,
+            )
+            self.assertEqual(result, 0)
+            self.assertIsNone(json.loads(output.getvalue())["last_run_id"])
+            self.assertEqual(last_success_path.read_bytes(), last_success)
+
     def test_recovery_point_older_than_the_freshness_objective_is_unhealthy(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             state_dir = Path(temp_dir)
@@ -182,6 +239,29 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(report.status, "unhealthy")
             self.assertEqual(
                 report.reason, "recovery state is unreadable: last-success.json"
+            )
+
+    def test_collection_as_attempt_status_is_invalid_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            state_dir = data_dir / "state"
+            state_dir.mkdir()
+            (state_dir / "last-run.json").write_text(
+                json.dumps({"run_id": "malformed", "status": []}),
+                encoding="utf-8",
+            )
+            output = io.StringIO()
+
+            result = main(
+                ["health", "--json"],
+                environment={"BACKUP_DATA_DIR": str(data_dir)},
+                output=output,
+            )
+
+            self.assertEqual(result, 1)
+            self.assertEqual(
+                json.loads(output.getvalue())["reason"],
+                "recovery state is invalid: last-run.json",
             )
 
 

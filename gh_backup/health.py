@@ -59,10 +59,12 @@ def evaluate_health(
     last_run_id: str | None = None
     if last_run is not None:
         run_id = last_run.get("run_id")
+        status = last_run.get("status")
         if (
             not isinstance(run_id, str)
             or not run_id
-            or last_run.get("status") not in {"verified", "failed", "degraded"}
+            or not isinstance(status, str)
+            or status not in {"verified", "failed", "degraded"}
         ):
             return HealthReport(
                 status="unhealthy",
@@ -124,6 +126,18 @@ def evaluate_health(
         return HealthReport(
             status="unhealthy",
             reason="latest backup run failed",
+            last_run_id=last_run_id,
+            recovery_point_run_id=recovery_point_run_id,
+            recovery_age_seconds=int(age.total_seconds()),
+        )
+    if (
+        last_run is not None
+        and last_run.get("status") == "verified"
+        and last_run_id != recovery_point_run_id
+    ):
+        return HealthReport(
+            status="unhealthy",
+            reason="latest verified run does not match the published recovery point",
             last_run_id=last_run_id,
             recovery_point_run_id=recovery_point_run_id,
             recovery_age_seconds=int(age.total_seconds()),
