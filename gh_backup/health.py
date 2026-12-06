@@ -41,6 +41,16 @@ def _parse_timestamp(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
 
 
+def _incomplete_report(reason: str, last_run_id: str | None = None) -> HealthReport:
+    return HealthReport(
+        status="unhealthy",
+        reason=reason,
+        last_run_id=last_run_id,
+        recovery_point_run_id=None,
+        recovery_age_seconds=None,
+    )
+
+
 def evaluate_health(
     *, state_dir: Path, now: datetime, maximum_age: timedelta
 ) -> HealthReport:
@@ -48,50 +58,31 @@ def evaluate_health(
     recovery_point_path = state_dir / "last-success.json"
     try:
         last_run = _read_json(last_run_path)
-    except (OSError, json.JSONDecodeError, ValueError):
-        return HealthReport(
-            status="unhealthy",
-            reason=f"recovery state is unreadable: {last_run_path.name}",
-            last_run_id=None,
-            recovery_point_run_id=None,
-            recovery_age_seconds=None,
-        )
+    except (OSError, ValueError):
+        return _incomplete_report(f"recovery state is unreadable: {last_run_path.name}")
+
     last_run_id: str | None = None
+    attempt_status: str | None = None
     if last_run is not None:
         run_id = last_run.get("run_id")
-        status = last_run.get("status")
+        attempt_status = last_run.get("status")
         if (
             not isinstance(run_id, str)
             or not run_id
-            or not isinstance(status, str)
-            or status not in {"verified", "failed", "degraded"}
+            or not isinstance(attempt_status, str)
+            or attempt_status not in {"verified", "failed", "degraded"}
         ):
-            return HealthReport(
-                status="unhealthy",
-                reason=f"recovery state is invalid: {last_run_path.name}",
-                last_run_id=None,
-                recovery_point_run_id=None,
-                recovery_age_seconds=None,
-            )
+            return _incomplete_report(f"recovery state is invalid: {last_run_path.name}")
         last_run_id = run_id
+
     try:
         recovery_point = _read_json(recovery_point_path)
-    except (OSError, json.JSONDecodeError, ValueError):
-        return HealthReport(
-            status="unhealthy",
-            reason=f"recovery state is unreadable: {recovery_point_path.name}",
-            last_run_id=last_run_id,
-            recovery_point_run_id=None,
-            recovery_age_seconds=None,
+    except (OSError, ValueError):
+        return _incomplete_report(
+            f"recovery state is unreadable: {recovery_point_path.name}", last_run_id
         )
     if recovery_point is None:
-        return HealthReport(
-            status="unhealthy",
-            reason="no verified recovery point exists",
-            last_run_id=last_run_id,
-            recovery_point_run_id=None,
-            recovery_age_seconds=None,
-        )
+        return _incomplete_report("no verified recovery point exists", last_run_id)
 
     try:
         run_id = recovery_point.get("run_id")
@@ -106,56 +97,30 @@ def evaluate_health(
         recovery_point_run_id = run_id
         finished_at = _parse_timestamp(finished_at_value)
     except (KeyError, TypeError, ValueError):
-        return HealthReport(
-            status="unhealthy",
-            reason=f"recovery state is invalid: {recovery_point_path.name}",
-            last_run_id=last_run_id,
-            recovery_point_run_id=None,
-            recovery_age_seconds=None,
+        return _incomplete_report(
+            f"recovery state is invalid: {recovery_point_path.name}", last_run_id
         )
+
     age = now.astimezone(UTC) - finished_at
-    if age.total_seconds() < 0:
-        return HealthReport(
-            status="unhealthy",
-            reason="latest recovery point timestamp is in the future",
-            last_run_id=last_run_id,
-            recovery_point_run_id=recovery_point_run_id,
-            recovery_age_seconds=int(age.total_seconds()),
-        )
-    if last_run and last_run.get("status") == "failed":
-        return HealthReport(
-            status="unhealthy",
-            reason="latest backup run failed",
-            last_run_id=last_run_id,
-            recovery_point_run_id=recovery_point_run_id,
-            recovery_age_seconds=int(age.total_seconds()),
-        )
-    if (
-        last_run is not None
-        and last_run.get("status") == "verified"
-        and last_run_id != recovery_point_run_id
-    ):
-        return HealthReport(
-            status="unhealthy",
-            reason="latest verified run does not match the published recovery point",
-            last_run_id=last_run_id,
-            recovery_point_run_id=recovery_point_run_id,
-            recovery_age_seconds=int(age.total_seconds()),
-        )
-    if age > maximum_age:
-        return HealthReport(
-            status="unhealthy",
-            reason="latest recovery point is stale",
-            last_run_id=last_run_id,
-            recovery_point_run_id=recovery_point_run_id,
-            recovery_age_seconds=int(age.total_seconds()),
-        )
+    age_seconds = age.total_seconds()
+    status = "unhealthy"
+    if age_seconds < 0:
+        reason = "latest recovery point timestamp is in the future"
+    elif attempt_status == "failed":
+        reason = "latest backup run failed"
+    elif attempt_status == "verified" and last_run_id != recovery_point_run_id:
+        reason = "latest verified run does not match the published recovery point"
+    elif age > maximum_age:
+        reason = "latest recovery point is stale"
+    else:
+        status = "healthy"
+        reason = "latest recovery point is current"
     return HealthReport(
-        status="healthy",
-        reason="latest recovery point is current",
+        status=status,
+        reason=reason,
         last_run_id=last_run_id,
         recovery_point_run_id=recovery_point_run_id,
-        recovery_age_seconds=int(age.total_seconds()),
+        recovery_age_seconds=int(age_seconds),
     )
 
 
