@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
+import re
 import subprocess
+import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -16,7 +20,13 @@ from gh_backup.process import CommandRunner, command_runner_from_environment
 from gh_backup.restore import verify_mirror_restore
 
 
+LOGGER = logging.getLogger(__name__)
 METADATA_EXPORT_TIMEOUT_SECONDS = 4 * 60 * 60
+GITHUB_LISTING_OUTAGE = re.compile(
+    r"^GET https://api\.github\.com/(?:user/repos|(?:users|orgs)/[^/\s?]+/repos)"
+    r"(?:\?\S*)?: (50[0234])\b",
+    re.MULTILINE,
+)
 
 
 class CommandBackupAdapter:
@@ -142,7 +152,32 @@ class CommandBackupAdapter:
             args.append("--github-user-option=owner")
         if self._config.include_submodules:
             args.append("--include-submodules")
-        self._run_command(args, check=True, text=True)
+
+        # ghorg uses one exit code for discovery failures and failed mirror updates.
+        for retry_delay in (5, 15, None):
+            result = self._run_command(args, capture_output=True, text=True, errors="replace")
+            if result.stdout:
+                print(result.stdout.replace(self._config.token, "***"), end="", flush=True)
+            if result.stderr:
+                print(
+                    result.stderr.replace(self._config.token, "***"),
+                    end="",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if result.returncode == 0:
+                return
+            outage = GITHUB_LISTING_OUTAGE.search(f"{result.stdout}\n{result.stderr}")
+            if outage is None or retry_delay is None:
+                break
+            LOGGER.warning(
+                "GitHub repository listing returned HTTP %s for %s; retrying ghorg in %s seconds",
+                outage[1],
+                target,
+                retry_delay,
+            )
+            time.sleep(retry_delay)
+        result.check_returncode()
 
     def export_metadata(self, target: str, target_kind: str) -> None:
         metadata_dir = self._config.data_dir / "metadata" / target

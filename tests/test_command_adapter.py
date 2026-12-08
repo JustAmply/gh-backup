@@ -2,8 +2,10 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 from gh_backup.command_adapter import CommandBackupAdapter
 from gh_backup.configuration import BackupConfig
@@ -134,6 +136,61 @@ class CommandBackupAdapterTests(unittest.TestCase):
                 ],
             )
             self.assertNotIn("secret-token", " ".join(commands.calls[0]))
+
+    def test_mirror_retries_a_transient_github_repository_listing_failure(self) -> None:
+        outage = (
+            "GET https://api.github.com/user/repos?page=1&per_page=100&type=owner: "
+            "502 Server Error []\n"
+        )
+        commands = Mock(
+            side_effect=[
+                subprocess.CompletedProcess(["ghorg"], 1, outage, ""),
+                subprocess.CompletedProcess(["ghorg"], 0, "Mirrors updated\n", ""),
+            ]
+        )
+        output = StringIO()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter = CommandBackupAdapter(
+                BackupConfig("OctoCat", (), "secret-token", Path(temp_dir), True),
+                run_command=commands,
+            )
+            self.addCleanup(adapter.cleanup)
+            with (
+                patch("time.sleep") as wait,
+                redirect_stdout(output),
+                self.assertLogs("gh_backup.command_adapter", level="WARNING") as retry_log,
+            ):
+                adapter.mirror_repositories("OctoCat", "user")
+
+        self.assertEqual(commands.call_count, 2)
+        self.assertEqual(commands.call_args_list[0], commands.call_args_list[1])
+        wait.assert_called_once_with(5)
+        self.assertIn(outage, output.getvalue())
+        self.assertIn("Mirrors updated", output.getvalue())
+        self.assertIn("HTTP 502", retry_log.output[0])
+
+    def test_mirror_listing_retry_is_bounded_and_other_failures_surface_immediately(self) -> None:
+        for error, delays in (
+            ("GET https://api.github.com/orgs/my-org/repos?page=2: 503 Server Error []", [5, 15]),
+            ("GET https://api.github.com/orgs/my-org/repos: 403 Forbidden []", []),
+            ("fatal: failed to fetch a mirror: server returned 502", []),
+        ):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as temp_dir:
+                commands = Mock(
+                    return_value=subprocess.CompletedProcess(["ghorg"], 1, "", error)
+                )
+                adapter = CommandBackupAdapter(
+                    BackupConfig("OctoCat", (), "secret-token", Path(temp_dir), True),
+                    run_command=commands,
+                )
+                try:
+                    with patch("time.sleep") as wait, redirect_stderr(StringIO()):
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            adapter.mirror_repositories("my-org", "organization")
+                finally:
+                    adapter.cleanup()
+                self.assertEqual(wait.call_args_list, [call(delay) for delay in delays])
+                self.assertEqual(commands.call_count, len(delays) + 1)
 
     def test_organization_metadata_command_uses_the_archival_resource_set(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
