@@ -189,7 +189,7 @@ class CommandBackupAdapter:
         repositories = self._bare_repositories(target)
         for repository in repositories:
             self._run_command(
-                ["git", "-C", str(repository), "fsck", "--full"],
+                ["git", "-C", str(repository), "fsck", "--full", "--no-dangling"],
                 check=True,
                 text=True,
             )

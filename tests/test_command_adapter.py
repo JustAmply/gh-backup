@@ -215,7 +215,10 @@ class CommandBackupAdapterTests(unittest.TestCase):
             detail = adapter.verify_backup("OctoCat")
 
             lfs_calls = [call for call in commands.calls if call[-3:] == ["lfs", "fetch", "--all"]]
-            fsck_calls = [call for call in commands.calls if call[-2:] == ["fsck", "--full"]]
+            fsck_calls = [
+                call for call in commands.calls
+                if call[3:] == ["fsck", "--full", "--no-dangling"]
+            ]
             self.assertEqual(len(lfs_calls), 2)
             self.assertEqual(len(fsck_calls), 2)
             self.assertIn("2 mirrors passed git fsck", detail)
