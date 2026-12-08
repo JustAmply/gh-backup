@@ -9,6 +9,8 @@ docker compose run --rm gh-backup health
 
 Preserve `state/last-run.json`, its referenced log, and the latest verified recovery point when investigating a failure. The run log contains backup-stage diagnostics. Use container logs for external tools' output. Run `validate` after changing credentials or storage. Confirm Restic is idle before clearing a lock, and investigate repeated integrity failures as a recovery incident.
 
+An HTTP 404 from a repository's `security-advisories` endpoint followed by a skip message means that advisories were unavailable to the backup credential. The metadata export continues. If that repository should have recoverable advisories, check access to the endpoint with the backup credential.
+
 ## Encrypted offsite storage
 
 Keep a separate copy outside the active backup volume. Initialize the selected Restic repository before setting `RESTIC_REPOSITORY` and mounting `RESTIC_PASSWORD_FILE` read-only.
